@@ -6,11 +6,12 @@
 
 pub use reqwest;
 use tauri::{
-    plugin::{Builder, TauriPlugin},
+    plugin::{Builder as PluginBuilder, TauriPlugin},
     Manager, Runtime,
 };
 
 pub use error::{Error, Result};
+pub use commands::Interceptor;
 
 mod commands;
 mod error;
@@ -24,68 +25,97 @@ const COOKIES_FILENAME: &str = ".cookies";
 pub(crate) struct Http {
     #[cfg(feature = "cookies")]
     cookies_jar: std::sync::Arc<crate::reqwest_cookie_store::CookieStoreMutex>,
+    #[cfg(feature = "interceptor")]
+    interceptor: Option<std::sync::Arc<dyn Interceptor>>,
 }
 
-pub fn init<R: Runtime>() -> TauriPlugin<R> {
-    Builder::<R>::new("http")
-        .setup(|app, _| {
-            #[cfg(feature = "cookies")]
-            let cookies_jar = {
-                use crate::reqwest_cookie_store::*;
-                use std::fs::File;
-                use std::io::BufReader;
+pub struct Builder {
+    #[cfg(feature = "interceptor")]
+    interceptor: Option<std::sync::Arc<dyn Interceptor>>,
+}
 
-                let cache_dir = app.path().app_cache_dir()?;
-                std::fs::create_dir_all(&cache_dir)?;
+impl Builder {
 
-                let path = cache_dir.join(COOKIES_FILENAME);
-                let file = File::options()
-                    .create(true)
-                    .append(true)
-                    .read(true)
-                    .open(&path)?;
+    pub fn new() -> Self {
+        Self {
+            interceptor: None,
+        }
+    }
 
-                let reader = BufReader::new(file);
-                CookieStoreMutex::load(path.clone(), reader).unwrap_or_else(|_e| {
-                    #[cfg(feature = "tracing")]
-                    tracing::warn!(
+    #[cfg(feature = "interceptor")]
+    pub fn with_interceptor(mut self, interceptor: impl Interceptor + 'static) -> Self {
+        self.interceptor = Some(std::sync::Arc::new(interceptor));
+        self
+    }
+
+    pub fn build<R: Runtime>(self) -> TauriPlugin<R> {
+
+        PluginBuilder::<R>::new("http")
+            .setup(|app, _| {
+                #[cfg(feature = "cookies")]
+                let cookies_jar = {
+                    use crate::reqwest_cookie_store::*;
+                    use std::fs::File;
+                    use std::io::BufReader;
+
+                    let cache_dir = app.path().app_cache_dir()?;
+                    std::fs::create_dir_all(&cache_dir)?;
+
+                    let path = cache_dir.join(COOKIES_FILENAME);
+                    let file = File::options()
+                        .create(true)
+                        .append(true)
+                        .read(true)
+                        .open(&path)?;
+
+                    let reader = BufReader::new(file);
+                    CookieStoreMutex::load(path.clone(), reader).unwrap_or_else(|_e| {
+                        #[cfg(feature = "tracing")]
+                        tracing::warn!(
                         "failed to load cookie store: {_e}, falling back to empty store"
                     );
-                    CookieStoreMutex::new(path, Default::default())
-                })
-            };
+                        CookieStoreMutex::new(path, Default::default())
+                    })
+                };
 
-            let state = Http {
+                let state = Http {
+                    #[cfg(feature = "cookies")]
+                    cookies_jar: std::sync::Arc::new(cookies_jar),
+                    #[cfg(feature = "interceptor")]
+                    interceptor: self.interceptor,
+                };
+
+                app.manage(state);
+
+                Ok(())
+            })
+            .on_event(|app, event| {
                 #[cfg(feature = "cookies")]
-                cookies_jar: std::sync::Arc::new(cookies_jar),
-            };
+                if let tauri::RunEvent::Exit = event {
+                    let state = app.state::<Http>();
 
-            app.manage(state);
-
-            Ok(())
-        })
-        .on_event(|app, event| {
-            #[cfg(feature = "cookies")]
-            if let tauri::RunEvent::Exit = event {
-                let state = app.state::<Http>();
-
-                match state.cookies_jar.request_save() {
-                    Ok(rx) => {
-                        let _ = rx.recv();
-                    }
-                    Err(_e) => {
-                        #[cfg(feature = "tracing")]
-                        tracing::error!("failed to save cookie jar: {_e}");
+                    match state.cookies_jar.request_save() {
+                        Ok(rx) => {
+                            let _ = rx.recv();
+                        }
+                        Err(_e) => {
+                            #[cfg(feature = "tracing")]
+                            tracing::error!("failed to save cookie jar: {_e}");
+                        }
                     }
                 }
-            }
-        })
-        .invoke_handler(tauri::generate_handler![
+            })
+            .invoke_handler(tauri::generate_handler![
             commands::fetch,
             commands::fetch_cancel,
             commands::fetch_send,
             commands::fetch_read_body,
             commands::fetch_cancel_body,
         ])
-        .build()
+            .build()
+    }
+}
+
+pub fn init<R: Runtime>() -> TauriPlugin<R> {
+    Builder::new().build()
 }

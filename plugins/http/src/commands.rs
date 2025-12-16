@@ -5,7 +5,7 @@
 use std::{future::Future, pin::Pin, str::FromStr, sync::Arc, time::Duration};
 
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use reqwest::{redirect::Policy, NoProxy};
+use reqwest::{redirect::Policy, NoProxy, Request, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use tauri::{
     async_runtime::Mutex,
@@ -174,6 +174,16 @@ fn attach_proxy(
     Ok(builder)
 }
 
+pub trait Interceptor: Send + Sync {
+
+    // consider #[async_trait] to clean this signature up
+    fn intercept_request<'a>(
+        &'a self,
+        req: RequestBuilder,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<RequestBuilder, Box<dyn std::error::Error + Send + Sync>>> + Send + 'a>>;
+
+}
+
 #[command]
 pub async fn fetch<R: Runtime>(
     webview: Webview<R>,
@@ -313,6 +323,13 @@ pub async fn fetch<R: Runtime>(
 
                 #[cfg(feature = "tracing")]
                 tracing::trace!("{:?}", request);
+
+                #[cfg(feature = "interceptor")]
+                {
+                    if let Some(interceptor) = state.interceptor.as_ref() {
+                        request = interceptor.intercept_request(request).await.map_err(|e|Error::InterceptError(e))?;
+                    }
+                }
 
                 let fut = async move { request.send().await.map_err(Into::into) };
 

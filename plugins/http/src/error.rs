@@ -43,6 +43,8 @@ pub enum Error {
     Utf8(#[from] std::string::FromUtf8Error),
     #[error("dangerous settings used but are not enabled")]
     DangerousSettings,
+    #[error(transparent)]
+    InterceptError(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl Serialize for Error {
